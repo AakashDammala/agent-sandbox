@@ -1,0 +1,27 @@
+# Chrome for one sandboxed project (built by `asb build`). Google Chrome runs on a virtual
+# screen; the user sees and uses it in a browser tab through noVNC (port 6080, published only to
+# the host's 127.0.0.1), and the project's agent drives it over CDP (127.0.0.1:9222 inside the
+# pod). The Chrome profile (logins, cookies) lives on the host and is mounted at
+# /home/chrome/profile; the agent container never sees it.
+FROM docker.io/library/debian:bookworm-slim
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      ca-certificates curl gnupg tini procps tzdata \
+      xvfb x11vnc novnc websockify openbox x11-xserver-utils \
+      fonts-liberation fonts-noto-core fonts-noto-color-emoji \
+ && curl -fsSL https://dl.google.com/linux/linux_signing_key.pub | gpg --dearmor -o /usr/share/keyrings/google-chrome.gpg \
+ && echo "deb [arch=amd64 signed-by=/usr/share/keyrings/google-chrome.gpg] https://dl.google.com/linux/chrome/deb/ stable main" \
+      > /etc/apt/sources.list.d/google-chrome.list \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends google-chrome-stable \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd -m -u 1000 -s /bin/bash chrome
+
+COPY start.sh /opt/chrome/start.sh
+
+ENV LANG=C.UTF-8
+USER chrome
+WORKDIR /home/chrome
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["/opt/chrome/start.sh"]

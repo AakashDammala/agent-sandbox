@@ -1,0 +1,43 @@
+# Agent sandbox image: where coding agents (Claude Code, Codex, ...) work on one project (built
+# by `asb build`). The project is mounted at /workspace and the sandbox's home at /home/agent,
+# both from the host; everything else is this image. No sudo: the agent is an ordinary user (uid 1000), which
+# with podman's --userns=keep-id is the host user's uid, so files it writes stay yours.
+FROM docker.io/library/node:22-bookworm
+
+# Node's user (uid 1000) becomes "agent". Common tools; no sudo; tini reaps zombie processes.
+RUN usermod -l agent -d /home/agent -m node && groupmod -n agent node \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends \
+      tini tmux ripgrep fd-find jq less nano vim-tiny file zip unzip procps htop tree \
+      bash-completion python3-venv python3-pip python3-dev sqlite3 rsync \
+ && apt-get purge -y sudo 2>/dev/null || true \
+ && rm -rf /var/lib/apt/lists/* \
+ && ln -s /usr/bin/fdfind /usr/local/bin/fd
+
+# uv (fast Python package and venv manager), from Astral's official image.
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
+
+# Playwright MCP: lets the agents drive the project's Chrome container over CDP (no browsers here).
+RUN npm install -g @playwright/mcp@latest && npm cache clean --force
+
+COPY init-home.sh sandbox-AGENTS.md gpu-setup.sh /opt/agent/
+
+# GPU lease sandboxes ("gpu": "lease"): the gpu-lease command, and the places where the host's
+# NVIDIA driver libraries, nvidia-smi and the GPU lease client folder are mounted. Login shells
+# (asb's tmux terminals) reset PATH, so profile.d puts the nvidia folder back.
+COPY gpu-lease /usr/local/bin/gpu-lease
+RUN mkdir -p /usr/local/nvidia/lib /usr/local/nvidia/bin /usr/local/lib/agent \
+ && ln -s /opt/laptop-power/laptop_power.py /usr/local/lib/agent/gpu-lease \
+ && echo /usr/local/nvidia/lib > /etc/ld.so.conf.d/000-nvidia-host.conf \
+ && printf 'case ":$PATH:" in *:/usr/local/nvidia/bin:*) ;; *) PATH="$PATH:/usr/local/nvidia/bin" ;; esac\n' \
+      > /etc/profile.d/nvidia-bin.sh
+
+ENV HOME=/home/agent \
+    PATH=/home/agent/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/nvidia/bin \
+    NPM_CONFIG_PREFIX=/home/agent/.local \
+    LANG=C.UTF-8 \
+    EDITOR=nano
+USER agent
+WORKDIR /workspace
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["sleep", "infinity"]

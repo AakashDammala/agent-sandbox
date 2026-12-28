@@ -1,0 +1,1318 @@
+#!/usr/bin/python3
+"""asb (agent-sandbox): one rootless Podman sandbox per project, for AI coding agents.
+
+asb makes and starts the sandbox and opens a terminal in it; you start whichever agent you
+like there: claude, codex, agy (Antigravity), grok, or anything you install. The agents asb
+knows how to install are listed in tools.json (add more there); a sandbox gets the ones its
+config.json ticks. Each project gets a pod, agent-NAME:
+  agent-NAME-sandbox  the work container (image localhost/agent-sandbox): the project folder at
+                      /workspace (several folders: each at /workspace/FOLDERNAME), its own home,
+                      and in it read-only folders at ~/readonly (default ~/agent-shared;
+                      several: ~/readonly/NAME)
+  agent-NAME-chrome   optional Google Chrome on a virtual screen (image localhost/agent-chrome):
+                      you use it in a browser tab at http://127.0.0.1:PORT (noVNC), the agents
+                      through the playwright MCP server (CDP, 127.0.0.1:9222 inside the pod)
+Optional GPU access, in one of two modes: "lease", where agents take GPU leases (gpu-lease)
+through a socket of their own from a GPU lease service on the host (see docs/design.md), which
+allows nothing else, and see the NVIDIA GPU whenever it's on; or "always", where the NVIDIA GPU
+is passed in directly (CDI; needs Podman 5 or newer and the NVIDIA Container Toolkit).
+Optional ports: web apps in the sandbox open in your browser at http://127.0.0.1:PORT.
+
+Rootless: no root daemon and no sudo. The pod keeps your uid (--userns=keep-id), so the agent is
+an ordinary user and files it writes in the project stay yours. No capabilities, no new
+privileges, memory and process limits. Internet works; the host's own services don't.
+
+Several terminals can work in one sandbox at once: asb NAME opens the main one, asb NAME:TAG
+another (each a tmux session that keeps running when you detach; same folders, home, logins,
+Chrome and GPU).
+
+The sandbox's files live outside the project, in ~/.local/share/agent-sandbox/NAME, where the
+agent can't change them:
+  config.json  the sandbox's settings (asb ls marks a sandbox whose config changed; the next
+               start of a stopped sandbox, or asb rebuild, applies it). Edit it freely:
+                 "folders"   folders the agents work in (read and write): /workspace
+                 "readonly"  folders they can only read (default ~/agent-shared): ~/readonly
+                 "tools"     each known agent (tools.json): true to install it
+                 "chrome"    true/false;  "gpu" false, "lease" or "always" (see GPU below)
+                 "ports"     [3000, "8080:3000"];  "memory" "8g"
+  home/        the sandbox's /home/agent: the agents, their logins and settings, tool installs
+  workspace/   /workspace itself when several folders are shared (each mounted in it)
+  chrome/      the Chrome profile (logins, cookies); mounted only in the Chrome container
+The agents in "tools" are downloaded once into ~/.local/share/agent-sandbox/.cache (by their
+official installers, in a throwaway container) and each new sandbox gets its own copy, which
+then updates itself. asb build downloads them again.
+
+Usage:
+  asb new NAME [--path DIR]... [--readonly DIR|none]... [--tools LIST|all] [--chrome]
+                 [--gpu [MODE]] [--port P]... [--memory 8g]
+                                make a sandbox (folder ~/codes/NAME; --path again shares more)
+  asb NAME[:TAG] [COMMAND...] a terminal in it (tmux: Ctrl+B D detaches, it keeps running);
+                                :TAG opens another; COMMAND runs that first (e.g. claude)
+  asb shell NAME [COMMAND...] a plain shell in the sandbox, without tmux (or run one command)
+  asb chrome NAME             open the sandbox's Chrome in your browser
+  asb ls                      list sandboxes
+  asb start|stop NAME... | --all
+  asb rebuild NAME... | --all [--chrome|--no-chrome] [--gpu [MODE]|--no-gpu] [--memory 8g]
+                [--tools LIST] [--add-folder DIR] [--remove-folder DIR] [--add-readonly DIR]
+                [--remove-readonly DIR] [--add-port P] [--remove-port P]
+                                recreate the containers (new images, config.json changes; the
+                                flags edit config.json); keeps its home, logins, Chrome profile
+  asb rm NAME [--purge]       remove the containers; --purge also deletes its home and Chrome
+                                profile. Shared folders are never deleted.
+  asb build [--pull]          build the images and download the agents again
+Ports: P is 3000 (laptop 3000 = sandbox 3000) or 8080:3000 (laptop 8080 -> sandbox 3000).
+GPU: --gpu lease (agents take leases from the GPU lease service; the GPU can stay off) or
+--gpu always (the GPU is passed in; Podman 5+, nvidia-ctk, the driver loaded). --gpu alone
+picks lease where the lease service is installed, otherwise always.
+"""
+import argparse
+import glob
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+
+HOME = os.path.realpath(os.path.expanduser("~"))
+STATE = os.path.join(HOME, ".local/share/agent-sandbox")
+TOOL_CACHE = os.path.join(STATE, ".cache")           # no sandbox mounts it
+SHARED = os.path.join(HOME, "agent-shared")         # the default read-only folder (no sandbox writes it)
+RO_BASE = "/home/agent/readonly"                    # where read-only folders are seen in a sandbox
+HERE = os.path.dirname(os.path.realpath(__file__))  # this repository
+IMAGES = os.path.join(HERE, "images")
+GPU_SKILL = os.path.join(HERE, "skills/gpu-lease/SKILL.md")
+IMG = {"agent": "localhost/agent-sandbox:latest", "chrome": "localhost/agent-chrome:latest"}
+PAUSE = "registry.k8s.io/pause:3.9"     # podman 3.4's default (k8s.gcr.io) is retired
+PORTS = range(6080, 6180)               # for the Chrome viewers
+CHROME_MEMORY = "4g"
+CDP = "http://127.0.0.1:9222"
+COMMANDS = {"new", "attach", "shell", "chrome", "ls", "list", "start", "stop", "rebuild", "rm",
+            "build", "help"}
+NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
+TAG_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,19}")       # asb NAME:TAG, another terminal
+# First line of the files agent writes into /workspace (several folders); keeps user edits
+WS_MARK = "<!-- written by agent from config.json; delete this line to keep your own version -->"
+# Never shared with a sandbox: they hold credentials, other apps' data, or this tool itself.
+SENSITIVE = (".ssh", ".gnupg", ".config", ".local", ".claude", ".codex", ".docker", ".aws",
+             ".kube", ".mozilla", "snap", ".password-store", ".pki")
+MEMORY_RE = re.compile(r"[1-9][0-9]*[bkmg]?")
+TOOLS_FILE = os.path.join(HERE, "tools.json")     # the agents asb can install (see its _about)
+TOOL_FIELDS = {"name", "install", "command", "bin", "keep", "settings", "notes", "skills",
+               "mcp_check", "mcp_add", "mcp_remove", "login"}
+# GPU access, from the laptop-power service (power/laptop_power.py): a lease-only socket per
+# sandbox, and the folder where it keeps the NVIDIA device nodes while the GPU is on.
+POWER_SOCKET = "/run/laptop-power/socket"
+SANDBOX_RUN = "/run/laptop-power/sandbox"
+GPU_NODES = "/dev/laptop-power-gpu"
+POWER_LIB = "/usr/local/lib/laptop-power"
+GPU_MODES = ("lease", "always")
+CDI_DIR = os.path.join(STATE, ".cdi")     # "always" mode: asb's own CDI spec of the GPU
+LIBDIR = "/usr/lib/x86_64-linux-gnu"
+# The host's NVIDIA driver libraries a CUDA program may load (compute, NVML, video codecs)
+NVIDIA_LIBS = ("libcuda.so.*", "libcudadebugger.so.*", "libnvidia-ml.so.*", "libnvidia-nvvm*.so.*",
+               "libnvidia-ptxjitcompiler.so.*", "libnvidia-gpucomp.so.*", "libnvidia-tileiras.so.*",
+               "libnvidia-allocator.so.*", "libnvidia-cfg.so.*", "libnvcuvid.so.*",
+               "libnvidia-encode.so.*")
+
+
+def die(msg):
+    sys.exit(f"❌ {msg}")
+
+
+def home_path(p):
+    """A path inside a sandbox home, as tools.json gives it: relative, no '..'."""
+    return isinstance(p, str) and p != "" and not p.startswith("/") and ".." not in p.split("/")
+
+
+def load_tools():
+    """agents/tools.json, checked."""
+    where = TOOLS_FILE
+    try:
+        with open(TOOLS_FILE) as f:
+            data = json.load(f)
+    except (OSError, ValueError) as e:
+        die(f"{where}: {e}")
+    tools = {}
+    for name, t in data.items():
+        if name.startswith("_"):
+            continue
+        if not NAME_RE.fullmatch(name) or not isinstance(t, dict):
+            die(f"{where}: {name!r}: names are lowercase letters, digits, - and _, each an object")
+        bad = set(t) - TOOL_FIELDS
+        if bad:
+            die(f"{where}: {name}: unknown field(s) {', '.join(sorted(bad))}")
+        for key in ("install", "command"):
+            if not isinstance(t.get(key), str) or not t[key].strip():
+                die(f"{where}: {name}: \"{key}\" is needed")
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", t["command"]):
+            die(f"{where}: {name}: \"command\" is a program name")
+        paths = list(t.get("keep", [])) + [t[k] for k in ("bin", "notes", "skills") if k in t]
+        if "settings" in t:
+            if not isinstance(t["settings"], dict) or not isinstance(t["settings"].get("drop", []), list):
+                die(f"{where}: {name}: \"settings\" is {{\"file\": PATH, \"drop\": [KEYS]}}")
+            paths.append(t["settings"].get("file"))
+        if not isinstance(t.get("keep", []), list) or not all(home_path(p) for p in paths):
+            die(f"{where}: {name}: paths are relative to the sandbox home, without '..'")
+        t.setdefault("name", name)
+        tools[name] = t
+    if not tools:
+        die(f"{where}: no agents listed")
+    return tools
+
+
+TOOLS = load_tools()
+WARNED = set()               # (sandbox, agent) already warned about: not in tools.json
+
+
+def podman(*args, capture=False, check=True, cdi=False):
+    """Run podman. capture=True returns its output (and hides it); errors print podman's message.
+    cdi=True lets it find asb's CDI spec of the GPU (the "always" GPU mode)."""
+    r = subprocess.run(["podman", *(["--cdi-spec-dir", CDI_DIR] if cdi else []), *args], text=True,
+                       stdout=subprocess.PIPE if capture else None,
+                       stderr=subprocess.PIPE if capture else None)
+    if check and r.returncode != 0:
+        err = (r.stderr or "").strip().splitlines()
+        die(f"podman {' '.join(args[:2])} failed" + (f": {err[-1]}" if err else ""))
+    return r
+
+
+def pod(n):
+    return f"agent-{n}"
+
+
+def ctr(n, part="sandbox"):
+    return f"agent-{n}-{part}"
+
+
+def sdir(n):
+    return os.path.join(STATE, n)
+
+
+def cfg_file(n):
+    return os.path.join(sdir(n), "config.json")
+
+
+def names():
+    if not os.path.isdir(STATE):
+        return []
+    return sorted(d for d in os.listdir(STATE) if os.path.isfile(cfg_file(d)))
+
+
+def parse_port(text):
+    """A port as given on the command line: 3000 or 8080:3000 (laptop:sandbox)."""
+    if re.fullmatch(r"\d+(:\d+)?", text):
+        host, inner = (int(x) for x in (text.split(":") if ":" in text else (text, text)))
+        if 1024 <= host <= 65535 and 1 <= inner <= 65535:
+            return int(text) if ":" not in text else text
+        die(f"port {text}: the laptop side must be 1024-65535 (e.g. 8080:{inner})")
+    die(f"port {text!r}: give 3000 (same on both sides) or 8080:3000 (laptop:sandbox)")
+
+
+def port_pairs(cfg):
+    """[(laptop port, sandbox port)] from "ports"."""
+    return [(p, p) if isinstance(p, int) else tuple(int(x) for x in p.split(":"))
+            for p in cfg["ports"]]
+
+
+def port_text(p):
+    return str(p) if isinstance(p, int) else p.replace(":", "→")
+
+
+def load(n):
+    """The sandbox's config.json, checked (the user may edit it by hand)."""
+    where = pretty(cfg_file(n))
+    try:
+        with open(cfg_file(n)) as f:
+            cfg = json.load(f)
+    except FileNotFoundError:
+        die(f"no sandbox named {n!r} (asb ls lists them; asb new {n} makes one)")
+    except ValueError as e:
+        die(f"{where} is not valid JSON: {e}")
+    if not isinstance(cfg, dict):
+        die(f"{where} should hold a JSON object")
+    cfg["name"] = n
+    for key, default in (("chrome", False), ("gpu", False), ("chrome_port", None), ("memory", "8g"),
+                         ("ports", []), ("tools", {}), ("readonly", [])):
+        cfg.setdefault(key, default)
+    if not isinstance(cfg["chrome"], bool):
+        die(f'{where}: "chrome" must be true or false')
+    if cfg["gpu"] is True:                       # before there were two modes
+        cfg["gpu"] = "lease"
+    if cfg["gpu"] is not False and cfg["gpu"] not in GPU_MODES:
+        die(f'{where}: "gpu" must be false, "lease" or "always"')
+    folders = cfg["folders"] if "folders" in cfg else None
+    if isinstance(folders, str):
+        folders = [folders]
+    if not isinstance(folders, list) or not folders or not all(isinstance(x, str) and x.strip()
+                                                               for x in folders):
+        die(f'{where}: "folders" must be a list of folder paths, like ["~/codes/{n}"]')
+    cfg["folders"] = folders
+    ro = [cfg["readonly"]] if isinstance(cfg["readonly"], str) else cfg["readonly"]
+    if not isinstance(ro, list) or not all(isinstance(x, str) and x.strip() for x in ro):
+        die(f'{where}: "readonly" must be a list of folder paths, like ["~/agent-shared"] (or [])')
+    cfg["readonly"] = ro
+    # "tools": {"claude": true, "codex": false, ...}; a plain list of names works too
+    ticks = {t: True for t in cfg["tools"]} if isinstance(cfg["tools"], list) else cfg["tools"]
+    if not isinstance(ticks, dict) or not all(isinstance(k, str) and isinstance(v, bool)
+                                              for k, v in ticks.items()):
+        die(f'{where}: "tools" ticks the agents to install, like {{"claude": true, "codex": false}}')
+    for t, on in ticks.items():
+        if on and t not in TOOLS and (n, t) not in WARNED:
+            WARNED.add((n, t))
+            print(f"⚠️  {n}: {t!r} isn't in {pretty(TOOLS_FILE)}; skipped", file=sys.stderr)
+    cfg["tools"] = [t for t in TOOLS if ticks.get(t)]          # in tools.json's order
+    if not isinstance(cfg["memory"], str) or not MEMORY_RE.fullmatch(cfg["memory"]):
+        die(f'{where}: "memory" must look like "8g" or "512m"')
+    cp = cfg["chrome_port"]
+    if cp is not None and (not isinstance(cp, int) or isinstance(cp, bool) or not 1024 <= cp <= 65535):
+        die(f'{where}: "chrome_port" must be a number from 1024 to 65535, or null')
+    if not isinstance(cfg["ports"], list):
+        die(f'{where}: "ports" must be a list, like [3000, "8080:3000"]')
+    seen = set()
+    for p in cfg["ports"]:
+        if isinstance(p, int) and not isinstance(p, bool):
+            host, inner = p, p
+        elif isinstance(p, str) and re.fullmatch(r"\d+:\d+", p):
+            host, inner = (int(x) for x in p.split(":"))
+        else:
+            die(f'{where}: "ports" items are numbers like 3000, or "8080:3000" (laptop:sandbox)')
+        if not 1024 <= host <= 65535 or not 1 <= inner <= 65535:
+            die(f'{where}: port {p}: the laptop side must be 1024-65535')
+        if host in seen:
+            die(f'{where}: laptop port {host} is listed twice')
+        seen.add(host)
+    return cfg
+
+
+CFG_ORDER = ("name", "folders", "readonly", "tools", "chrome", "gpu", "ports", "memory",
+             "chrome_port", "created")
+
+
+def save(cfg):
+    """Write config.json: the keys in a readable order, every agent of tools.json in "tools"
+    (true or false), so new ones show up to tick."""
+    out = {k: cfg[k] for k in CFG_ORDER if k in cfg}
+    out["tools"] = {t: t in cfg.get("tools", []) for t in TOOLS}
+    out.update({k: v for k, v in cfg.items() if k not in out})
+    path = cfg_file(cfg["name"])
+    with open(path + ".tmp", "w") as f:
+        json.dump(out, f, indent=2)
+        f.write("\n")
+    os.replace(path + ".tmp", path)
+
+
+def pretty(path):
+    return "~" + path[len(HOME):] if path == HOME or path.startswith(HOME + "/") else path
+
+
+def linked_config():
+    """The real places of config that is linked into your home from elsewhere, e.g. ~/.bashrc ->
+    ~/dotfiles/bashrc (dotfiles in ~, everything in ~/.config and ~/.local/bin). A sandbox that
+    could change them would change what your shell or your programs run: never shared."""
+    out = {}
+    for d, dots_only in ((HOME, True), (os.path.join(HOME, ".config"), False),
+                         (os.path.join(HOME, ".local/bin"), False)):
+        try:
+            entries = os.listdir(d)
+        except OSError:
+            continue
+        for e in entries:
+            link = os.path.join(d, e)
+            if (e.startswith(".") or not dots_only) and os.path.islink(link):
+                out.setdefault(os.path.realpath(link), link)
+    return out
+
+
+def check_project(path):
+    """A folder a sandbox may share: not home or above it, nothing holding credentials, not this
+    repository (a sandboxed agent that could edit this tool would escape when you next run it),
+    nothing holding the real files of config linked into your home (a dotfiles repository)."""
+    p = os.path.realpath(os.path.expanduser(path))
+    if ":" in p:
+        die(f"refusing to share {pretty(p)}: Podman can't mount a path with ':' in it")
+    def overlaps(other):
+        return p == other or p.startswith(other + "/") or other.startswith(p + "/")
+    if p == "/" or overlaps(HOME) and not p.startswith(HOME + "/"):
+        die(f"refusing to share {pretty(p)}: it holds your whole home folder")
+    for s in SENSITIVE:
+        if overlaps(os.path.join(HOME, s)):
+            die(f"refusing to share {pretty(p)}: it overlaps ~/{s} (credentials or app data)")
+    if overlaps(HERE):
+        die(f"refusing to share {pretty(p)}: it overlaps {pretty(HERE)}, which holds this tool")
+    for target, link in linked_config().items():
+        if overlaps(target):
+            die(f"refusing to share {pretty(p)}: it holds {pretty(target)}, which {pretty(link)} links "
+                "to; an agent could change what your shell or programs run")
+    return p
+
+
+def overlaps(a, b):
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
+
+
+def resolve_folders(folders):
+    """The shared folders, checked and resolved. One folder is /workspace itself; several are
+    /workspace/NAME each, NAME being the folder's own name, so those must differ."""
+    out = []
+    for f in folders:
+        p = check_project(f)
+        if p not in out:
+            out.append(p)
+    by_name = {}
+    for p in out:
+        b = os.path.basename(p)
+        if b in by_name and len(out) > 1:
+            die(f"two shared folders are both called {b!r} ({pretty(by_name[b])} and {pretty(p)}); "
+                "inside the sandbox each is /workspace/NAME, so the names must differ")
+        by_name[b] = p
+        for q in out:
+            if q != p and q.startswith(p + "/"):
+                die(f"{pretty(q)} is inside {pretty(p)}, which is already shared")
+    shared = os.path.realpath(SHARED)
+    for p in out:
+        if overlaps(p, shared):
+            die(f"{pretty(SHARED)} is only for reading: it goes in \"readonly\", not \"folders\"" if p == shared
+                else f"{pretty(p)} overlaps {pretty(SHARED)}, which sandboxes may only read")
+    return out
+
+
+def resolve_readonly(paths, folders):
+    """The read-only folders, checked and resolved. One is ~/readonly in the sandbox; several
+    are ~/readonly/NAME each. None may overlap the sandbox's own (writable) folders: the agent
+    could write it through those."""
+    out = []
+    for f in paths:
+        p = check_project(f)
+        if p not in out:
+            out.append(p)
+    by_name = {}
+    for p in out:
+        b = os.path.basename(p)
+        if b in by_name and len(out) > 1:
+            die(f"two read-only folders are both called {b!r} ({pretty(by_name[b])} and {pretty(p)}); "
+                "inside the sandbox each is ~/readonly/NAME, so the names must differ")
+        by_name[b] = p
+        for q in out:
+            if q != p and q.startswith(p + "/"):
+                die(f"{pretty(q)} is inside {pretty(p)}, which is already read-only")
+        for q in folders:
+            if overlaps(p, q):
+                die((f"{pretty(p)} is already in \"folders\" (writable)" if p == q else
+                     f"{pretty(p)} overlaps {pretty(q)}, which the sandbox can write") +
+                    "; a folder is either in \"folders\" or in \"readonly\"")
+    return out
+
+
+def check_readonly_exist(cfg):
+    """Read-only folders must exist; ~/agent-shared is made when missing."""
+    for p in cfg["readonly"]:
+        if p == os.path.realpath(SHARED) and not os.path.lexists(p):
+            os.makedirs(p, mode=0o755)
+        if not os.path.isdir(p):
+            die(f"the read-only folder {pretty(p)} doesn't exist (create it, or fix \"readonly\" in "
+                f"{pretty(cfg_file(cfg['name']))})")
+
+
+def workspace_names(folders, base="/workspace"):
+    """Where each folder is seen inside the sandbox (base: /workspace, or RO_BASE)."""
+    if len(folders) == 1:
+        return [base]
+    return [f"{base}/{os.path.basename(p)}" for p in folders]
+
+
+def no_links(base, rel):
+    """True when no part of base/rel (below base) is a symbolic link. Used before agent writes
+    into a sandbox's home from the host: a link planted by the agent could point anywhere."""
+    path = base
+    for part in rel.split("/"):
+        path = os.path.join(path, part)
+        if os.path.islink(path):
+            return False
+    return True
+
+
+def timezone():
+    try:
+        return open("/etc/timezone").read().strip()
+    except OSError:
+        return "UTC"
+
+
+def ports_taken(skip=None):
+    """Laptop ports other sandboxes publish (stopped ones keep theirs): {port: who}."""
+    taken = {}
+    for m in names():
+        if m == skip:
+            continue
+        c = load(m)
+        if c["chrome"] and c["chrome_port"]:
+            taken[c["chrome_port"]] = f"{m}'s Chrome"
+        for host, _ in port_pairs(c):
+            taken[host] = m
+    return taken
+
+
+def port_free(port):
+    with socket.socket() as s:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind(("127.0.0.1", port))
+            return True
+        except OSError:
+            return False
+
+
+def free_port(cfg=None):
+    used = set(ports_taken()) | {h for h, _ in (port_pairs(cfg) if cfg else [])}
+    for port in PORTS:
+        if port not in used and port_free(port):
+            return port
+    die(f"no free port in {PORTS.start}-{PORTS.stop - 1}")
+
+
+def check_ports(cfg):
+    """Before the pod is made (its old one is gone): its laptop ports are its own and free."""
+    taken = ports_taken(skip=cfg["name"])
+    own = {cfg["chrome_port"]: "its Chrome viewer"} if cfg["chrome"] else {}
+    for host, inner in port_pairs(cfg):
+        who = taken.get(host) or own.get(host)
+        if who:
+            die(f"laptop port {host} is already used by {who}; use another laptop port, e.g. "
+                f"{host + 1}:{inner} (laptop:sandbox)")
+        if not port_free(host):
+            die(f"laptop port {host} is in use by another program; use another laptop port, e.g. "
+                f"{host + 1}:{inner} (laptop:sandbox)")
+
+
+def pod_states():
+    r = podman("pod", "ps", "--format", "{{.Name}} {{.Status}}", capture=True, check=False)
+    out = {}
+    for line in (r.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            out[parts[0]] = parts[1].lower()
+    return out
+
+
+def images_ready(chrome):
+    need = ["agent"] + (["chrome"] if chrome else [])
+    missing = [k for k in need if podman("image", "exists", IMG[k], check=False).returncode != 0]
+    if missing:
+        print(f"Building the sandbox image{'s' if len(missing) > 1 else ''} first "
+              "(downloads about 1 GB; a few minutes)...")
+        build(missing)
+
+
+def build(kinds, pull=False):
+    for k in kinds:
+        print(f"── building {IMG[k]}")
+        podman("build", *(["--pull-always"] if pull else []), "-t", IMG[k],
+               os.path.join(IMAGES, k))
+    podman("image", "prune", "-f", capture=True, check=False)   # old untagged layers
+
+
+def nvidia_libs():
+    """The host's NVIDIA driver libraries (the real files; ldconfig makes the links inside)."""
+    return [f for pat in NVIDIA_LIBS for f in sorted(glob.glob(os.path.join(LIBDIR, pat)))
+            if os.path.isfile(f) and not os.path.islink(f)]
+
+
+def power_request(req):
+    """One request to the laptop-power service (you're one of its control_users)."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.settimeout(30)
+        s.connect(POWER_SOCKET)
+        s.sendall(json.dumps(req).encode() + b"\n")
+        with s.makefile("rb") as f:
+            line = f.readline()
+        return json.loads(line)
+    except (OSError, ValueError) as e:
+        return {"ok": False, "error": f"the laptop-power service isn't reachable ({e})"}
+    finally:
+        s.close()
+
+
+def gpu_access(n, on):
+    """Give sandbox n its lease-only socket from the power service (it keeps it across restarts
+    and reboots), or take it away, which also ends the sandbox's leases."""
+    resp = power_request({"op": "sandbox_add" if on else "sandbox_remove", "name": n})
+    if resp.get("ok") or not on:
+        return
+    err = resp.get("error", "")
+    if "unknown request" in err:
+        die("the GPU lease service is older than GPU sandboxes; update it")
+    die(f"GPU access for {n}: {err}" + ("" if "control_users" in err else
+                                        " (systemctl status laptop-power)"))
+
+
+def lease_service():
+    """Is a GPU lease service installed here?"""
+    return os.path.exists(POWER_SOCKET)
+
+
+def gpu_mode(value):
+    """--gpu's value: lease, always, or (given alone) whichever fits this machine."""
+    if value == "auto":
+        return "lease" if lease_service() else "always"
+    return value
+
+
+def driver_loaded():
+    return os.path.exists("/proc/driver/nvidia/version")
+
+
+def prepare_cdi():
+    """The "always" GPU mode: a CDI spec of the NVIDIA GPU, which nvidia-ctk writes into asb's
+    state folder (no sudo, and no sandbox mounts it). Made again for each new container, so it
+    follows driver updates."""
+    r = podman("version", "--format", "{{.Client.Version}}", capture=True, check=False)
+    if not re.match(r"([5-9]|[1-9][0-9])\.", r.stdout.strip()):
+        die(f'"gpu": "always" needs Podman 5 or newer, for CDI (this is {r.stdout.strip() or "?"}); '
+            'use "lease" with a GPU lease service, or a newer Podman')
+    if not shutil.which("nvidia-ctk"):
+        die('"gpu": "always" needs nvidia-ctk, from the NVIDIA Container Toolkit (see the README)')
+    if not driver_loaded():
+        die("the NVIDIA driver isn't loaded, so the GPU can't be passed in (nvidia-smi checks it)")
+    if lease_service():
+        print("⚠️  This machine has a GPU lease service, which may turn the GPU off while no one "
+              "holds a lease; a sandbox with the GPU always on doesn't take leases, so its GPU "
+              "can go away. --gpu lease fits this machine.")
+    # Written next to the folder and moved in whole: podman reads every spec in CDI_DIR
+    tmp = CDI_DIR + ".new"
+    shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp, mode=0o700)
+    os.makedirs(CDI_DIR, mode=0o700, exist_ok=True)
+    out = os.path.join(tmp, "nvidia.yaml")
+    r = subprocess.run(["nvidia-ctk", "cdi", "generate", "--format", "yaml", "--output", out],
+                       capture_output=True, text=True)
+    if r.returncode or not os.path.isfile(out):
+        shutil.rmtree(tmp, ignore_errors=True)
+        err = [l for l in (r.stderr or r.stdout or "").strip().splitlines() if "level=info" not in l]
+        die("nvidia-ctk couldn't describe the GPU" + (f": {err[-1]}" if err else ""))
+    os.replace(out, os.path.join(CDI_DIR, "nvidia.yaml"))
+    os.rmdir(tmp)
+
+
+def spec(cfg):
+    """What the containers are made from; kept on them as a label, to notice config changes.
+    Keys appear only when used, so sandboxes made before a feature existed don't look changed
+    because of it."""
+    s = {"memory": cfg["memory"], "chrome": cfg["chrome"],
+         "port": cfg["chrome_port"] if cfg["chrome"] else None, "gpu": cfg["gpu"]}
+    if len(cfg["folders"]) == 1:
+        s["project"] = cfg["folders"][0]
+    else:
+        s["folders"] = sorted(cfg["folders"])
+    if cfg["gpu"]:
+        s["nvidia"] = [os.path.basename(f) for f in nvidia_libs()]   # changes with the driver
+    if cfg["ports"]:
+        s["ports"] = sorted([list(p) for p in port_pairs(cfg)])
+    if cfg["readonly"]:
+        s["readonly"] = sorted(cfg["readonly"])
+    return s
+
+
+def applied_spec(n):
+    r = podman("container", "inspect", "--format", '{{index .Config.Labels "agent-sandbox.spec"}}',
+               ctr(n), capture=True, check=False)
+    try:
+        return json.loads(r.stdout.strip()) if r.returncode == 0 else None
+    except ValueError:
+        return None            # made before the label existed
+
+
+def create(cfg):
+    """Create and start the pod and its containers from the config."""
+    n = cfg["name"]
+    check_ports(cfg)
+    args = ["pod", "create", "--name", pod(n), "--userns=keep-id", "--infra-image", PAUSE,
+            "--hostname", f"sandbox-{n}", "--label", f"agent-sandbox={n}"]
+    if cfg["chrome"]:
+        args += ["-p", f"127.0.0.1:{cfg['chrome_port']}:6080"]
+    for host, inner in port_pairs(cfg):
+        args += ["-p", f"127.0.0.1:{host}:{inner}"]
+    gpu = []
+    if cfg["gpu"] == "always":
+        prepare_cdi()
+        gpu = ["--device", "nvidia.com/gpu=all"]
+    elif cfg["gpu"] == "lease":
+        for path in (f"{SANDBOX_RUN}/{n}", GPU_NODES, POWER_LIB):
+            if not os.path.isdir(path):
+                die(f"{path} is missing; is the laptop-power service installed and running?")
+        # The sandbox's own socket at the path the gpu-lease client uses, the device-node
+        # folder (/dev/nvidia* are linked into it by gpu-setup.sh), the client, the driver
+        gpu = ["-v", f"{SANDBOX_RUN}/{n}:/run/laptop-power:ro", "-v", f"{GPU_NODES}:{GPU_NODES}:ro",
+               "-v", f"{POWER_LIB}:/opt/laptop-power:ro"]
+        for f in nvidia_libs():
+            gpu += ["-v", f"{f}:/usr/local/nvidia/lib/{os.path.basename(f)}:ro"]
+        if os.path.isfile("/usr/bin/nvidia-smi"):
+            gpu += ["-v", "/usr/bin/nvidia-smi:/usr/local/nvidia/bin/nvidia-smi:ro"]
+    folders = cfg["folders"]
+    if len(folders) == 1:
+        mounts = ["-v", f"{folders[0]}:/workspace"]
+    else:
+        # /workspace is the sandbox's own folder, with each shared folder mounted in it. Nothing
+        # of the sandbox runs now (its containers were just removed), so links it may have left
+        # here can be dealt with before the mounts.
+        ws = os.path.join(sdir(n), "workspace")
+        os.makedirs(ws, mode=0o755, exist_ok=True)
+        want = {os.path.basename(p) for p in folders}
+        for entry in os.listdir(ws):
+            path = os.path.join(ws, entry)
+            if entry not in want and os.path.isdir(path) and not os.path.islink(path):
+                try:
+                    os.rmdir(path)                   # an empty mount point of a removed folder
+                except OSError:
+                    pass
+        mounts = ["-v", f"{ws}:/workspace"]
+        for p in folders:
+            point = os.path.join(ws, os.path.basename(p))
+            if os.path.islink(point):
+                os.unlink(point)
+            elif os.path.lexists(point) and not os.path.isdir(point):
+                die(f"{pretty(point)} is a file, where {pretty(p)} should be mounted; move it away")
+            os.makedirs(point, mode=0o755, exist_ok=True)
+            mounts += ["-v", f"{p}:/workspace/{os.path.basename(p)}"]
+    # Read-only folders: ~/readonly in the sandbox's home (not in /workspace, which may be the
+    # user's project: the mount point would show up there, and git would list the files). The
+    # home is the agent's to change, but nothing of the sandbox runs now, so a link it left at a
+    # mount point can be removed before the mounts.
+    ro_mounts = []
+    if cfg["readonly"]:
+        base = os.path.join(sdir(n), "home", "readonly")
+        if os.path.islink(base):
+            os.unlink(base)
+        elif os.path.lexists(base) and not os.path.isdir(base):
+            die(f"{pretty(base)} is a file, where the read-only folders go; move it away")
+        os.makedirs(base, mode=0o755, exist_ok=True)
+        want = {os.path.basename(p) for p in cfg["readonly"]} if len(cfg["readonly"]) > 1 else set()
+        for entry in os.listdir(base):
+            path = os.path.join(base, entry)
+            if entry not in want and os.path.isdir(path) and not os.path.islink(path):
+                try:
+                    os.rmdir(path)                   # an empty mount point of a removed folder
+                except OSError:
+                    pass
+        if len(cfg["readonly"]) > 1:
+            for p in cfg["readonly"]:
+                point = os.path.join(base, os.path.basename(p))
+                if os.path.islink(point):
+                    os.unlink(point)
+                elif os.path.lexists(point) and not os.path.isdir(point):
+                    die(f"{pretty(point)} is a file, where {pretty(p)} should be mounted; move it away")
+                os.makedirs(point, mode=0o755, exist_ok=True)
+        for p, inside in zip(cfg["readonly"], workspace_names(cfg["readonly"], RO_BASE)):
+            ro_mounts += ["-v", f"{p}:{inside}:ro"]
+    podman(*args, capture=True)
+    common = ["--pod", pod(n), "--security-opt", "no-new-privileges", "--cap-drop", "all",
+              "--pids-limit", "4096", "-e", f"TZ={timezone()}", "--label", f"agent-sandbox={n}"]
+    podman("run", "-d", "--name", ctr(n), *common, "--memory", cfg["memory"],
+           "--label", f"agent-sandbox.spec={json.dumps(spec(cfg), sort_keys=True)}",
+           *mounts, "-v", f"{sdir(n)}/home:/home/agent", *ro_mounts, *gpu,
+           "-e", f"AGENT_NAME={n}", "-e", f"AGENT_PORTS={' '.join(f'{h}:{i}' for h, i in port_pairs(cfg))}",
+           IMG["agent"], capture=True, cdi=cfg["gpu"] == "always")
+    if cfg["chrome"]:
+        os.makedirs(os.path.join(sdir(n), "chrome"), mode=0o700, exist_ok=True)
+        podman("run", "-d", "--name", ctr(n, "chrome"), *common, "--memory", CHROME_MEMORY,
+               "-v", f"{sdir(n)}/chrome:/home/chrome/profile", IMG["chrome"], capture=True)
+
+
+def in_sandbox(n, *cmd, check=True, capture=False):
+    return podman("exec", ctr(n), *cmd, check=check, capture=capture)
+
+
+def cache_home(tool):
+    return os.path.join(TOOL_CACHE, tool, "home")
+
+
+def fill_cache(tool):
+    """Install an agent with its official installer, in a throwaway container, into the cache.
+    Only this ever writes the cache: nothing is copied back from a sandbox, which could have
+    changed its copy. Returns True when the cache is ready."""
+    t = TOOLS[tool]
+    final = os.path.join(TOOL_CACHE, tool)
+    tmp = final + ".new"
+    shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(os.path.join(tmp, "home"), mode=0o700)
+    os.chmod(STATE, 0o700)
+    print(f"Downloading {t['name']} once for all sandboxes (about a minute)...")
+    r = podman("run", "--rm", "--userns=keep-id", "--security-opt", "no-new-privileges",
+               "--cap-drop", "all", "-v", f"{tmp}/home:/home/agent", IMG["agent"],
+               "bash", "-c", t["install"], capture=True, check=False)
+    if r.returncode or not all(os.path.lexists(os.path.join(tmp, "home", rel)) for rel in t["keep"]):
+        err = (r.stderr or r.stdout or "").strip().splitlines()
+        print(f"⚠️  {t['name']} download failed{': ' + err[-1] if err else ''}")
+        shutil.rmtree(tmp, ignore_errors=True)
+        return False
+    shutil.rmtree(os.path.join(tmp, "home/.npm"), ignore_errors=True)    # npm's download cache
+    shutil.rmtree(final, ignore_errors=True)
+    os.rename(tmp, final)
+    return True
+
+
+def tool_link(tool):
+    """Where the agent's command is found in a sandbox home (on PATH)."""
+    return f".local/bin/{TOOLS[tool]['command']}"
+
+
+def seed_tools(n, tools):
+    """Give a sandbox home its own copy of each cached agent it lacks: seconds instead of a
+    download. Real copies, not hard links, which would let one sandbox change the program
+    another runs. Per-install IDs in settings files are left out; each sandbox makes its own."""
+    home = os.path.join(sdir(n), "home")
+    for tool in tools:
+        t = TOOLS[tool]
+        if not t.get("keep"):
+            continue                            # no cache: its installer runs in the sandbox
+        settings = t.get("settings", {}).get("file")
+        rels = t["keep"] + [tool_link(tool)] + ([t["bin"]] if "bin" in t else []) + ([settings] if settings else [])
+        if os.path.lexists(os.path.join(home, tool_link(tool))) or \
+                ("bin" in t and os.path.lexists(os.path.join(home, t["bin"]))):
+            continue                            # already there
+        if not all(no_links(home, rel) for rel in rels):
+            print(f"⚠️  {pretty(home)} has a symbolic link where {t['name']} goes; not copying it from "
+                  "the host (the sandbox installs it itself)")
+            continue
+        if any(os.path.lexists(os.path.join(home, rel)) for rel in t["keep"]):
+            continue                            # half there: its installer in the sandbox fixes it
+        src = cache_home(tool)
+        if not all(os.path.lexists(os.path.join(src, rel)) for rel in t["keep"]) and not fill_cache(tool):
+            continue                            # the installer then runs in the sandbox
+        for rel in t["keep"]:
+            a, b = os.path.join(src, rel), os.path.join(home, rel)
+            os.makedirs(os.path.dirname(b), exist_ok=True)
+            if os.path.islink(a):
+                os.symlink(os.readlink(a), b)
+            elif os.path.isdir(a):
+                shutil.copytree(a, b, symlinks=True)
+            else:
+                shutil.copy2(a, b)
+        if "bin" in t and not os.path.lexists(os.path.join(home, tool_link(tool))):
+            os.makedirs(os.path.join(home, ".local/bin"), exist_ok=True)
+            os.symlink(f"/home/agent/{t['bin']}", os.path.join(home, tool_link(tool)))
+        if settings and not os.path.lexists(os.path.join(home, settings)):
+            try:
+                with open(os.path.join(src, settings)) as f:
+                    data = json.load(f)
+            except (OSError, ValueError):
+                data = None
+            if isinstance(data, dict):
+                for key in t["settings"].get("drop", []):
+                    data.pop(key, None)
+                os.makedirs(os.path.dirname(os.path.join(home, settings)) or home, exist_ok=True)
+                fd = os.open(os.path.join(home, settings), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "w") as f:
+                    json.dump(data, f, indent=2)
+
+
+def setup_home(cfg):
+    """Seed the sandbox's home: its agents, your git name/email, the Chrome MCP server and the
+    gpu-lease skill for each agent, the note on several folders."""
+    n = cfg["name"]
+    seed_tools(n, cfg["tools"])
+    in_sandbox(n, "/opt/agent/init-home.sh", *[TOOLS[t]["notes"] for t in cfg["tools"] if "notes" in TOOLS[t]])
+    installed = []
+    for tool in cfg["tools"]:
+        t = TOOLS[tool]
+        link, cmd = f"/home/agent/{tool_link(tool)}", t["command"]
+        real = f"/home/agent/{t['bin']}" if "bin" in t else link
+        if in_sandbox(n, "test", "-e", real, check=False, capture=True).returncode:
+            print(f"Installing {t['name']} in the sandbox...")
+            in_sandbox(n, "bash", "-c", t["install"], check=False)
+        if "bin" in t:                          # its command on PATH, as in seed_tools
+            in_sandbox(n, "sh", "-c", f'[ -e "{link}" ] || ln -s "{real}" "{link}"', check=False)
+        r = in_sandbox(n, cmd, "--version", check=False, capture=True)
+        if r.returncode == 0:
+            installed.append(tool)
+            print(f"   {t['name']}: {r.stdout.strip().splitlines()[-1] if r.stdout.strip() else 'ok'}")
+        else:
+            print(f"⚠️  {t['name']} isn't working in {n}; install it there yourself: {t['install']}")
+    for key in ("user.name", "user.email"):
+        val = subprocess.run(["git", "config", "--global", key], text=True,
+                             capture_output=True).stdout.strip()
+        have = in_sandbox(n, "git", "config", "--global", key, check=False, capture=True)
+        if val and not have.stdout.strip():
+            in_sandbox(n, "git", "config", "--global", key, val)
+    for tool in installed:
+        t = TOOLS[tool]
+        if not all(k in t for k in ("mcp_check", "mcp_add", "mcp_remove")):
+            continue
+        has_mcp = in_sandbox(n, "sh", "-c", t["mcp_check"], check=False, capture=True).returncode == 0
+        if cfg["chrome"] and not has_mcp:
+            in_sandbox(n, "sh", "-c", t["mcp_add"].replace("{cdp}", CDP), check=False, capture=True)
+        elif not cfg["chrome"] and has_mcp:
+            in_sandbox(n, "sh", "-c", t["mcp_remove"], check=False, capture=True)
+    # Files in the sandbox's home or /workspace are written from inside it, as the agent: a
+    # link the agent left there then leads only to places it can write anyway.
+    # The gpu-lease skill, only where the GPU is leased
+    for tool, t in TOOLS.items():
+        if "skills" not in t:
+            continue
+        skill = f"/home/agent/{t['skills']}/gpu-lease"
+        if cfg["gpu"] == "lease" and tool in installed:
+            with open(GPU_SKILL) as f:
+                write_in_sandbox(n, f"{skill}/SKILL.md", f.read())
+        elif cfg["gpu"] != "lease":
+            in_sandbox(n, "rm", "-rf", skill, check=False)
+    if len(cfg["folders"]) > 1:
+        lines = [WS_MARK, "# Shared folders", "",
+                 "This sandbox shares several folders from the user's computer, each its own project:", ""]
+        for p, inside in zip(cfg["folders"], workspace_names(cfg["folders"])):
+            lines.append(f"- `{inside}`: `{pretty(p)}` on the host")
+        lines += ["", "Work in the one the task is about. Each may have its own git repository and "
+                  "AGENTS.md / CLAUDE.md. Files you put directly in /workspace stay in the sandbox, "
+                  "not in a project."]
+        if cfg["readonly"]:
+            lines += ["", f"Reference files you may read but not change: `{RO_BASE}`."]
+        lines.append("")
+        write_in_sandbox(n, "/workspace/AGENTS.md", "\n".join(lines), only_if_marked=True)
+        write_in_sandbox(n, "/workspace/CLAUDE.md", f"{WS_MARK}\n@AGENTS.md\n", only_if_marked=True)
+
+
+def write_in_sandbox(n, path, text, only_if_marked=False):
+    """Write a file inside the sandbox, as the agent user. only_if_marked: leave a file there
+    alone unless agent wrote it (its first line is WS_MARK)."""
+    script = 'f="$1"; mkdir -p "$(dirname "$f")"; '
+    if only_if_marked:
+        script += '[ -e "$f" ] && [ "$(head -n 1 "$f")" != "$2" ] && exit 0; '
+    script += 'cat > "$f"'
+    r = subprocess.run(["podman", "exec", "-i", ctr(n), "sh", "-c", script, "sh", path, WS_MARK],
+                       input=text, text=True, capture_output=True)
+    if r.returncode:
+        print(f"⚠️  couldn't write {path} in {n}: {(r.stderr or '').strip()}")
+
+
+def gpu_setup(n):
+    """After each start: link /dev/nvidia* and register the driver libraries (as the container's
+    root, which the agent can't become)."""
+    r = podman("exec", "--user", "0", ctr(n), "/opt/agent/gpu-setup.sh", capture=True, check=False)
+    if r.returncode:
+        err = (r.stderr or r.stdout or "").strip().splitlines()
+        die(f"GPU setup in {n} failed{': ' + err[-1] if err else ''}. If its image is older than GPU "
+            f"support: asb build, then asb rebuild {n}")
+
+
+def ensure_running(n, rebuild=False):
+    """Bring sandbox n up as its config.json says. The containers are made again when they're
+    missing, when asked (rebuild), or when the config changed while the sandbox was stopped; a
+    running one keeps going with a note, since that would end the sessions in it."""
+    cfg = load(n)
+    folders = resolve_folders(cfg["folders"])
+    readonly = resolve_readonly(cfg["readonly"], folders)
+    if (cfg["chrome"] and not cfg["chrome_port"]) or folders != cfg["folders"] or \
+            readonly != cfg["readonly"]:
+        cfg["folders"], cfg["readonly"] = folders, readonly
+        if cfg["chrome"] and not cfg["chrome_port"]:
+            cfg["chrome_port"] = free_port(cfg)
+        save(cfg)
+    state = pod_states().get(pod(n))
+    want = spec(cfg)
+    have = applied_spec(n) if state else None
+    # A pod whose work container is gone can't be used: make it again
+    usable = state is not None and podman("container", "exists", ctr(n), check=False).returncode == 0
+    if rebuild or not usable or (have != want and state != "running"):
+        for p in folders:
+            if not os.path.isdir(p):
+                die(f"the shared folder {pretty(p)} doesn't exist (create it, or fix \"folders\" in "
+                    f"{pretty(cfg_file(n))})")
+        check_readonly_exist(cfg)
+        images_ready(cfg["chrome"])
+        if cfg["gpu"] == "lease":
+            gpu_access(n, True)
+        elif (have or {}).get("gpu") in (True, "lease"):
+            gpu_access(n, False)            # no more leases: its socket goes, with its leases
+        podman("pod", "rm", "-f", pod(n), capture=True, check=False)
+        create(cfg)
+        if cfg["gpu"] == "lease":
+            gpu_setup(n)
+        setup_home(cfg)
+        if state is not None and not rebuild:
+            print(f"✅ {n}: made again with the changed config.json")
+        return cfg
+    if have != want:
+        diff = sorted(k for k in set(want) | set(have or {}) if (have or {}).get(k) != want.get(k))
+        print(f"⚠️  {n}: config.json changed ({', '.join(diff)}) while it runs; asb rebuild {n} "
+              "applies it (restarts the sandbox, ending the sessions in it)")
+    if state != "running":
+        if cfg["gpu"] == "lease":
+            gpu_access(n, True)
+        elif cfg["gpu"] == "always" and not driver_loaded():
+            die(f"{n} has the GPU always on, but the NVIDIA driver isn't loaded (nvidia-smi checks it)")
+        podman("pod", "start", pod(n), capture=True)
+    if (have or {}).get("gpu") in (True, "lease"):
+        gpu_setup(n)
+    return cfg
+
+
+def parse_tools(text):
+    text = text.strip()
+    tools = [] if text in ("", "none") else list(TOOLS) if text == "all" else \
+        [t for t in re.split(r"[,\s]+", text) if t]
+    for t in tools:
+        if t not in TOOLS:
+            die(f"--tools: {t!r} isn't in {pretty(TOOLS_FILE)} ({', '.join(TOOLS)}); add it there, or "
+                "install it yourself in the sandbox")
+    return list(dict.fromkeys(tools))
+
+
+def show_access(cfg):
+    """The lines about reaching a sandbox: folders, shared folder, ports, browser, GPU, agents."""
+    n = cfg["name"]
+    for i, (p, inside) in enumerate(zip(cfg["folders"], workspace_names(cfg["folders"]))):
+        print(f"   {'Folders: ' if i == 0 else '         '} {pretty(p)} → {inside}")
+    for i, (p, inside) in enumerate(zip(cfg["readonly"], workspace_names(cfg["readonly"], RO_BASE))):
+        print(f"   {'Read-only:' if i == 0 else '          '} {pretty(p)} → {inside}")
+    for host, inner in port_pairs(cfg):
+        print(f"   Port:     http://127.0.0.1:{host} → port {inner} in the sandbox")
+    if cfg["chrome"]:
+        print(f"   Browser:  asb chrome {n}   (http://127.0.0.1:{cfg['chrome_port']}; log in to sites there)")
+    if cfg["gpu"] == "lease":
+        print("   GPU:      agents take GPU leases with gpu-lease (only leases; they see the GPU while on)")
+    elif cfg["gpu"] == "always":
+        print("   GPU:      the NVIDIA GPU, always available (nvidia-smi)")
+    if cfg["tools"]:
+        print(f"   Agents:   {', '.join(TOOLS[t]['command'] for t in cfg['tools'])} (type it in the "
+              "terminal; first time, log in:)")
+        for tool in cfg["tools"]:
+            if TOOLS[tool].get("login"):
+                print(f"             {TOOLS[tool]['login']}")
+    else:
+        print(f"   Agents:   none installed; set them to true in \"tools\" in config.json, then "
+              f"asb rebuild {n} (or --tools claude,codex)")
+
+
+def cmd_new(a):
+    n = a.name
+    if not NAME_RE.fullmatch(n) or n in COMMANDS:
+        die("name: lowercase letters, digits, - and _ (up to 40), and not an asb command")
+    if os.path.exists(sdir(n)):
+        die(f"sandbox {n!r} exists (asb {n} opens it; asb rm {n} --purge deletes it)")
+    if not MEMORY_RE.fullmatch(a.memory):
+        die("--memory must look like 8g or 512m")
+    folders = resolve_folders(a.path or [os.path.join(HOME, "codes", n)])
+    made = [p for p in folders if not os.path.isdir(p)]
+    ro = a.readonly or [SHARED]
+    readonly = [] if ro == ["none"] else resolve_readonly(ro, folders)
+    tools = parse_tools(a.tools) if a.tools is not None else []
+    cfg = {"name": n, "folders": folders, "readonly": readonly, "tools": tools, "chrome": a.chrome,
+           "gpu": gpu_mode(a.gpu) if a.gpu else False, "ports": [parse_port(p) for p in a.port or []],
+           "chrome_port": None,
+           "memory": a.memory, "created": time.strftime("%Y-%m-%d %H:%M")}
+    check_readonly_exist(cfg)
+    if a.chrome:
+        cfg["chrome_port"] = free_port(cfg)
+    images_ready(a.chrome)
+    os.makedirs(os.path.join(sdir(n), "home"), mode=0o700)
+    os.chmod(STATE, 0o700)
+    try:
+        for p in made:
+            os.makedirs(p)
+        save(cfg)
+        load(n)                                  # the same checks as a hand-edited config.json
+        cfg = ensure_running(n, rebuild=True)
+    except BaseException:
+        podman("pod", "rm", "-f", pod(n), capture=True, check=False)
+        if cfg["gpu"] == "lease":
+            gpu_access(n, False)
+        shutil.rmtree(sdir(n), ignore_errors=True)
+        for p in made:
+            try:
+                os.rmdir(p)
+            except OSError:
+                pass
+        raise
+    print(f"\n✅ Sandbox {n} is ready." + (f" New folder: {', '.join(pretty(p) for p in made)}." if made else ""))
+    print(f"   Open it:  asb {n}   (a terminal in it; Ctrl+B D detaches, asb {n} comes back)")
+    print(f"   More:     asb {n}:TAG another terminal in it, e.g. one per agent")
+    show_access(cfg)
+    print(f"   Settings: {pretty(cfg_file(n))} (the next start applies changes)")
+
+
+def session_name(n, tag):
+    """The tmux session of asb NAME[:TAG]: NAME for the main one, NAME-TAG for the others."""
+    return n if tag in (None, "", "main") else f"{n}-{tag}"
+
+
+def sessions(n):
+    """The terminals open in sandbox n, by tag ("main" for the main one)."""
+    r = in_sandbox(n, "tmux", "list-sessions", "-F", "#{session_name}", check=False, capture=True)
+    if r.returncode:
+        return []
+    return ["main" if s == n else s[len(n) + 1:] if s.startswith(n + "-") else s for s in r.stdout.split()]
+
+
+def cmd_attach(n, tag, command):
+    if tag and not TAG_RE.fullmatch(tag):
+        die("the part after ':' names another terminal: lowercase letters, digits, - and _ (up to 20)")
+    ensure_running(n)
+    # A command runs first and the terminal stays (a shell) when it ends; if the session is
+    # already open, tmux just goes back to it.
+    run = ["bash", "-c", '"$@"; exec bash', "bash", *command] if command else []
+    os.execvp("podman", ["podman", "exec", "-it", "-e", "TERM=xterm-256color",
+                         "-e", "COLORTERM=truecolor", ctr(n),
+                         "tmux", "new-session", "-A", "-s", session_name(n, tag), *run])
+
+
+def cmd_shell(a):
+    ensure_running(a.name)
+    tty = ["-t"] if sys.stdin.isatty() and sys.stdout.isatty() else []
+    os.execvp("podman", ["podman", "exec", "-i", *tty, "-e", "TERM=xterm-256color",
+                         "-e", "COLORTERM=truecolor", ctr(a.name), *(a.command or ["bash"])])
+
+
+def cmd_chrome(a):
+    cfg = load(a.name)
+    if not cfg["chrome"]:
+        die(f"{a.name} has no browser (asb rebuild {a.name} --chrome adds one)")
+    cfg = ensure_running(a.name)
+    base = f"http://127.0.0.1:{cfg['chrome_port']}"
+    url = base + "/vnc.html?autoconnect=1&resize=scale&reconnect=1"
+    for _ in range(60):
+        try:
+            urllib.request.urlopen(base + "/vnc.html", timeout=1).close()
+            break
+        except OSError:
+            time.sleep(0.25)
+    if not a.print:
+        subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    print(f"Chrome for {a.name}: {url}")
+
+
+def cmd_ls(a):
+    ns = names()
+    if not ns:
+        print("No sandboxes yet: asb new NAME [--chrome]")
+        return
+    states = pod_states()
+    rows = [("NAME", "STATE", "TERMINALS", "BROWSER", "GPU", "PORTS", "FOLDERS")]
+    stale = []
+    for n in ns:
+        cfg = load(n)
+        state = states.get(pod(n), "removed")
+        if state != "removed" and applied_spec(n) != spec(cfg):
+            stale.append(n)
+            state += "*"
+        running = sessions(n) if state.startswith("running") else []
+        rows.append((n, state, ",".join(running) or "-",
+                     f"http://127.0.0.1:{cfg['chrome_port']}" if cfg["chrome"] and cfg["chrome_port"] else
+                     ("on" if cfg["chrome"] else "-"), cfg["gpu"] or "-",
+                     ",".join(port_text(p) for p in cfg["ports"]) or "-",
+                     ", ".join([pretty(p) for p in cfg["folders"]] +
+                               [f"{pretty(p)} (read-only)" for p in cfg["readonly"]])))
+    k = len(rows[0]) - 1
+    w = [max(len(r[i]) for r in rows) for i in range(k)]
+    for r in rows:
+        print("  ".join(f"{r[i]:<{w[i]}}" for i in range(k)) + "  " + r[k])
+    if stale:
+        print("* config.json changed since it was made: applied at its next start, or now with "
+              "asb rebuild " + " ".join(stale))
+
+
+def targets(a):
+    if a.all:
+        return names()
+    if not a.names:
+        die("name a sandbox, or --all")
+    for n in a.names:
+        load(n)
+    return a.names
+
+
+def cmd_start(a):
+    for n in targets(a):
+        ensure_running(n)
+        print(f"▶ {n} running")
+
+
+def cmd_stop(a):
+    states = pod_states()
+    for n in targets(a):
+        if states.get(pod(n)) == "running":
+            podman("pod", "stop", "-t", "15", pod(n), capture=True)
+        print(f"■ {n} stopped")
+
+
+def cmd_rebuild(a):
+    if a.memory and not MEMORY_RE.fullmatch(a.memory):
+        die("--memory must look like 8g or 512m")
+    if (a.add_folder or a.remove_folder or a.add_port or a.remove_port) and (a.all or len(a.names) != 1):
+        die("--add-/--remove-folder and --add-/--remove-port change one sandbox at a time")
+    for n in targets(a):
+        cfg = load(n)
+        for f in a.remove_folder or []:
+            p = os.path.realpath(os.path.expanduser(f))
+            keep = [q for q in cfg["folders"] if os.path.realpath(q) != p and os.path.basename(q) != f]
+            if len(keep) == len(cfg["folders"]):
+                die(f"{f} isn't shared with {n} (it shares {', '.join(pretty(q) for q in cfg['folders'])})")
+            cfg["folders"] = keep
+        if a.add_folder:
+            cfg["folders"] = cfg["folders"] + [check_project(f) for f in a.add_folder]
+        if not cfg["folders"]:
+            die(f"{n} needs at least one shared folder")
+        cfg["folders"] = resolve_folders(cfg["folders"])
+        for p in cfg["folders"]:
+            if not os.path.isdir(p):
+                die(f"{pretty(p)} doesn't exist")
+        for f in a.remove_readonly or []:
+            p = os.path.realpath(os.path.expanduser(f))
+            keep = [q for q in cfg["readonly"] if os.path.realpath(q) != p and os.path.basename(q) != f]
+            if len(keep) == len(cfg["readonly"]):
+                if a.all:
+                    continue                    # --all: only the sandboxes that have it
+                die(f"{f} isn't read-only in {n}")
+            cfg["readonly"] = keep
+        cfg["readonly"] = resolve_readonly(cfg["readonly"] + (a.add_readonly or []), cfg["folders"])
+        for text in a.remove_port or []:
+            gone = parse_port(text)
+            host = gone if isinstance(gone, int) else int(gone.split(":")[0])
+            keep = [p for p in cfg["ports"] if (p if isinstance(p, int) else int(p.split(":")[0])) != host]
+            if len(keep) == len(cfg["ports"]):
+                die(f"{n} doesn't publish laptop port {host}")
+            cfg["ports"] = keep
+        cfg["ports"] = cfg["ports"] + [parse_port(p) for p in a.add_port or []]
+        if a.chrome is not None and a.chrome != cfg["chrome"]:
+            cfg["chrome"] = a.chrome
+            cfg["chrome_port"] = None
+        if a.gpu is not None:
+            cfg["gpu"] = gpu_mode(a.gpu) if a.gpu else False
+        if a.memory:
+            cfg["memory"] = a.memory
+        if a.tools is not None:
+            cfg["tools"] = parse_tools(a.tools)
+        check_readonly_exist(cfg)
+        save(cfg)
+        load(n)                                   # the same checks as a hand-edited config.json
+        cfg = ensure_running(n, rebuild=True)
+        print(f"✅ {n} rebuilt")
+        show_access(cfg)
+
+
+def cmd_rm(a):
+    cfg = load(a.name)
+    podman("pod", "rm", "-f", pod(a.name), capture=True, check=False)
+    if cfg["gpu"] == "lease":
+        gpu_access(a.name, False)
+    print(f"Removed the containers of {a.name}.")
+    if not a.purge:
+        print(f"Its home, logins and Chrome profile stay in {pretty(sdir(a.name))} "
+              f"(asb rebuild {a.name} brings it back; asb rm {a.name} --purge deletes them).")
+        return
+    if not a.yes:
+        ans = input(f"Delete {pretty(sdir(a.name))} (the sandbox's logins, settings, installed "
+                    f"tools and Chrome profile)? The shared folders are kept. [y/N] ")
+        if ans.strip().lower() not in ("y", "yes"):
+            print("Kept.")
+            return
+    try:
+        shutil.rmtree(sdir(a.name))
+    except PermissionError:                  # files owned by another uid inside the sandbox
+        podman("unshare", "rm", "-rf", sdir(a.name))
+    print(f"Deleted {pretty(sdir(a.name))}. The shared folders are untouched.")
+
+
+def cmd_build(a):
+    build(["agent", "chrome"], pull=a.pull)
+    for tool, t in TOOLS.items():     # new sandboxes start from the current versions
+        if t.get("keep") and os.path.isdir(os.path.join(TOOL_CACHE, tool)):
+            fill_cache(tool)
+    if names():
+        print("Sandboxes keep their old image until rebuilt: asb rebuild --all")
+
+
+def main(argv):
+    if argv and argv[0] not in COMMANDS and not argv[0].startswith("-"):
+        n, _, tag = argv[0].partition(":")
+        if n in names():
+            return cmd_attach(n, tag, argv[1:])
+        die(f"no sandbox or command {n!r} (asb help)")
+    if argv and argv[0] == "attach":
+        if len(argv) < 2:
+            die("asb attach NAME[:TAG] [COMMAND...]")
+        n, _, tag = argv[1].partition(":")
+        load(n)
+        return cmd_attach(n, tag, argv[2:])
+    p = argparse.ArgumentParser(prog="asb", description=__doc__.split("\n\n")[0],
+                                formatter_class=argparse.RawDescriptionHelpFormatter,
+                                epilog="\n\n".join(__doc__.split("\n\n")[1:]))
+    sub = p.add_subparsers(dest="cmd")
+    s = sub.add_parser("new", help="make a sandbox")
+    s.add_argument("name")
+    s.add_argument("--path", action="append", help="folder to share (default ~/codes/NAME; made if "
+                   "missing); give it again to share more, each then at /workspace/FOLDERNAME")
+    s.add_argument("--readonly", action="append", metavar="DIR",
+                   help=f"folder the agents can only read (default {pretty(SHARED)}, made if missing; "
+                   "seen at ~/readonly in the sandbox; give it again for more, each then at "
+                   "~/readonly/FOLDERNAME; 'none' for none)")
+    s.add_argument("--chrome", action="store_true", help="add a Chrome container")
+    s.add_argument("--gpu", nargs="?", const="auto", choices=GPU_MODES + ("auto",), default=False,
+                   metavar="MODE", help="GPU access: lease (agents take GPU leases) or always (the GPU "
+                   "is passed in); alone, lease where a GPU lease service is installed, else always")
+    s.add_argument("--port", action="append", metavar="P",
+                   help="publish a port to http://127.0.0.1 on the laptop: 3000 or 8080:3000")
+    s.add_argument("--tools", metavar="LIST",
+                   help=f"agents to install, from {', '.join(TOOLS)}, or 'all' (default none)")
+    s.add_argument("--memory", default="8g", help="memory limit for the sandbox (default 8g)")
+    s.set_defaults(func=cmd_new)
+    for name, func, hlp in (("shell", cmd_shell, "a plain shell in the sandbox (or one command)"),
+                            ("chrome", cmd_chrome, "open the sandbox's Chrome"),
+                            ("rm", cmd_rm, "remove a sandbox's containers")):
+        s = sub.add_parser(name, help=hlp)
+        s.add_argument("name")
+        s.set_defaults(func=func)
+        if name == "chrome":
+            s.add_argument("--print", action="store_true", help="only print the address")
+        if name == "shell":
+            s.add_argument("command", nargs=argparse.REMAINDER, help="a command to run instead of bash")
+        if name == "rm":
+            s.add_argument("--purge", action="store_true",
+                           help="also delete its home, logins and Chrome profile")
+            s.add_argument("--yes", action="store_true", help="don't ask before --purge")
+    for name in ("ls", "list"):
+        sub.add_parser(name, help="list sandboxes").set_defaults(func=cmd_ls)
+    for name, func in (("start", cmd_start), ("stop", cmd_stop), ("rebuild", cmd_rebuild)):
+        s = sub.add_parser(name, help=f"{name} sandboxes")
+        s.add_argument("names", nargs="*")
+        s.add_argument("--all", action="store_true")
+        s.set_defaults(func=func)
+        if name == "rebuild":
+            g = s.add_mutually_exclusive_group()
+            g.add_argument("--chrome", dest="chrome", action="store_true", default=None)
+            g.add_argument("--no-chrome", dest="chrome", action="store_false")
+            g = s.add_mutually_exclusive_group()
+            g.add_argument("--gpu", nargs="?", const="auto", choices=GPU_MODES + ("auto",), default=None,
+                           metavar="MODE", help="lease or always (alone: as for asb new)")
+            g.add_argument("--no-gpu", dest="gpu", action="store_false")
+            s.add_argument("--memory")
+            s.add_argument("--tools", metavar="LIST", help=f"agents to install, from {', '.join(TOOLS)}; 'all'")
+            s.add_argument("--add-folder", action="append", metavar="DIR", help="share one more folder")
+            s.add_argument("--remove-folder", action="append", metavar="DIR",
+                           help="stop sharing a folder (its path or name)")
+            s.add_argument("--add-readonly", action="append", metavar="DIR",
+                           help="one more folder the agents can only read (works with --all)")
+            s.add_argument("--remove-readonly", action="append", metavar="DIR",
+                           help="stop sharing a read-only folder (its path or name)")
+            s.add_argument("--add-port", action="append", metavar="P", help="publish a port: 3000 or 8080:3000")
+            s.add_argument("--remove-port", action="append", metavar="P", help="stop publishing a laptop port")
+    s = sub.add_parser("build", help="build the images and download the agents")
+    s.add_argument("--pull", action="store_true", help="also fetch newer base images")
+    s.set_defaults(func=cmd_build)
+    sub.add_parser("help").set_defaults(func=lambda a: p.print_help())
+    a = p.parse_args(argv)
+    if not a.cmd:
+        cmd_ls(a)
+        print("\nasb help: all commands")
+        return
+    a.func(a)
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except KeyboardInterrupt:
+        sys.exit(130)

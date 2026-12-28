@@ -1,0 +1,67 @@
+{
+  "_about": [
+    "Coding agents that `asb` can install in sandboxes. A sandbox gets only those set to true in",
+    "\"tools\" in its config.json (none by default). Add any terminal agent here; or just install",
+    "one by hand inside a sandbox (npm, uv, curl): its home keeps it.",
+    "Each agent is installed once with its own installer, in a throwaway container, into",
+    "~/.local/share/agent-sandbox/.cache/NAME/home, and new sandboxes get their own copy of the",
+    "paths in \"keep\" (relative to the home). Without \"keep\" the installer runs in each sandbox.",
+    "Installers only ever run inside containers, as the sandbox user, never on the laptop.",
+    "Fields: name; install (shell command); command (what you type); bin (the real program when",
+    "it isn't ~/.local/bin/COMMAND: a link is made there); keep; settings (a JSON file to copy",
+    "without the listed per-install keys); notes (the file it reads instructions from: the sandbox",
+    "notes go there); skills (its skills folder: the gpu-lease skill goes there in GPU sandboxes);",
+    "mcp_check / mcp_add / mcp_remove (shell commands for the Chrome MCP server, {cdp} is its",
+    "address); login (shown to you: how to log in from a sandbox)."
+  ],
+  "claude": {
+    "name": "Claude Code",
+    "install": "curl -fsSL https://claude.ai/install.sh | bash",
+    "command": "claude",
+    "keep": [".local/share/claude", ".local/bin/claude"],
+    "settings": {"file": ".claude.json", "drop": ["machineID", "userID", "firstStartTime"]},
+    "notes": ".claude/CLAUDE.md",
+    "skills": ".claude/skills",
+    "mcp_check": "claude mcp get playwright",
+    "mcp_add": "claude mcp add --scope user playwright -- playwright-mcp --cdp-endpoint {cdp}",
+    "mcp_remove": "claude mcp remove --scope user playwright",
+    "login": "claude, then /login: open the link it shows, paste the code back"
+  },
+  "codex": {
+    "name": "Codex",
+    "install": "npm install -g @openai/codex",
+    "command": "codex",
+    "keep": [".local/lib/node_modules/@openai/codex", ".local/bin/codex"],
+    "notes": ".codex/AGENTS.md",
+    "skills": ".codex/skills",
+    "mcp_check": "codex mcp get playwright",
+    "mcp_add": "codex mcp add playwright -- playwright-mcp --cdp-endpoint {cdp}",
+    "mcp_remove": "codex mcp remove playwright",
+    "login": "codex login --device-auth (the browser login can't reach the sandbox)"
+  },
+  "antigravity": {
+    "name": "Antigravity CLI",
+    "install": "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+    "command": "agy",
+    "keep": [".local/bin/agy"],
+    "notes": ".gemini/AGENTS.md",
+    "skills": ".gemini/config/skills",
+    "mcp_check": "agy mcp list | grep -qw playwright",
+    "mcp_add": "agy mcp add playwright -- playwright-mcp --cdp-endpoint {cdp}",
+    "mcp_remove": "agy mcp remove playwright",
+    "login": "agy login --no-browser (open the link anywhere, paste the code back)"
+  },
+  "grok": {
+    "name": "Grok Build",
+    "install": "curl -fsSL https://x.ai/cli/install.sh | bash",
+    "command": "grok",
+    "bin": ".grok/bin/grok",
+    "keep": [".grok/bin", ".grok/downloads", ".grok/completions"],
+    "notes": ".grok/AGENTS.md",
+    "skills": ".grok/skills",
+    "mcp_check": "grok mcp list | grep -qw playwright",
+    "mcp_add": "grok mcp add playwright -- playwright-mcp --cdp-endpoint {cdp}",
+    "mcp_remove": "grok mcp remove playwright",
+    "login": "grok login --device-auth"
+  }
+}

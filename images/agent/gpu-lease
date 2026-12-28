@@ -1,0 +1,17 @@
+#!/bin/bash
+# gpu-lease inside an agent sandbox: the host's GPU lease client (laptop-power; its folder is
+# mounted read-only at /opt/laptop-power) talking to this sandbox's own socket, mounted at
+# /run/laptop-power/socket. Only GPU leases work through that socket.
+client=/opt/laptop-power/laptop_power.py
+if [ ! -r "$client" ] || [ ! -S /run/laptop-power/socket ]; then
+    if [ -e /dev/nvidiactl ] && command -v nvidia-smi >/dev/null; then
+        echo "gpu-lease: not needed here: this sandbox has the GPU always on (nvidia-smi)." >&2
+        exit 0
+    fi
+    echo "gpu-lease: this sandbox has no GPU access. The user can turn it on from the host:" \
+         "\"gpu\": \"lease\" (or \"always\") in" \
+         "~/.local/share/agent-sandbox/${AGENT_NAME:-NAME}/config.json, then asb rebuild ${AGENT_NAME:-NAME}." >&2
+    exit 2
+fi
+# Run through a link named gpu-lease: the client picks what to do by the name it's called by
+exec /usr/bin/python3 -I /usr/local/lib/agent/gpu-lease "$@"

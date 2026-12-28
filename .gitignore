@@ -1,0 +1,10 @@
+# Python
+__pycache__/
+*.pyc
+# Local secrets and settings: never commit these
+.env
+*.env
+*.local.json
+secrets/
+# Private notes of the maintainer (machine-specific, personal)
+.private/
